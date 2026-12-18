@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"discord-quest-completer/pkg/api"
+	"discord-quest-completer/pkg/auth"
 	"discord-quest-completer/pkg/captcha"
 	"discord-quest-completer/pkg/config"
 	"discord-quest-completer/pkg/i18n"
@@ -23,6 +24,7 @@ import (
 	"discord-quest-completer/pkg/pacing"
 	"discord-quest-completer/pkg/presence"
 	"discord-quest-completer/pkg/scanner"
+	"discord-quest-completer/pkg/session"
 	"discord-quest-completer/pkg/spoofer"
 	"discord-quest-completer/pkg/updater"
 )
@@ -122,6 +124,26 @@ func main() {
 
 	fmt.Printf("[+] OS: %s | Arch: %s | CPU Cores: %d\n", runtime.GOOS, runtime.GOARCH, runtime.NumCPU())
 	fmt.Printf("[+] Language: %s (Auto-detected / Configured)\n", i18n.GetLanguage())
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	// Session bootstrap modes (Method 1: Remote Auth QR, Method 2: Browser Session Import)
+	if cfg.LoginQR {
+		if err := runLoginQRMode(ctx, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "[-] Remote Auth QR login failed: %v\n", err)
+			exitCode = 1
+		}
+		return
+	}
+	if strings.TrimSpace(cfg.ImportSession) != "" {
+		if err := runImportSessionMode(ctx, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "[-] Session import failed: %v\n", err)
+			exitCode = 1
+		}
+		return
+	}
+
 	fmt.Printf("[+] Loaded token: %s\n", config.MaskToken(cfg.Token))
 	fmt.Printf("[+] Mode: %s\n", getModeString(cfg))
 	fmt.Printf("[+] Polling Interval: %v | Auto-Enroll: %t | Concurrency: %d\n", cfg.PollInterval, cfg.AutoAccept, cfg.Concurrency)
@@ -144,16 +166,41 @@ func main() {
 		}
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-
 	// 1. Fetch Latest Client Build Number dynamically from Discord CDN
 	fmt.Println(i18n.M().ScrapingCDN)
 	buildNumber := api.FetchLatestBuildNumber()
 	fmt.Printf(i18n.M().ActiveBuild, buildNumber)
 
-	// 2. Initialize API Client
+	// 2. Initialize API Client and restore persistent session bundle (if present)
 	apiClient := api.NewClient(cfg.Token, buildNumber)
+	device := resolveConfiguredDevice(cfg)
+	activeSessionPath := session.FindExistingSession(cfg.SessionPath, cfg.CacheDir)
+	var activeSession *session.SessionBundle
+	if activeSessionPath != "" {
+		if loadedSess, sessErr := session.LoadSession(activeSessionPath); sessErr == nil {
+			// Apply stored cookies/fingerprint only when running the same account token
+			if loadedSess.Token == cfg.Token {
+				activeSession = loadedSess
+				applySessionToClient(apiClient, activeSession, device)
+				fmt.Printf("[+] Loaded session bundle (%s, %d cookies) from %s\n",
+					activeSession.Source, len(activeSession.Cookies), activeSessionPath)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "[!] Could not read session bundle %s: %v\n", activeSessionPath, sessErr)
+		}
+	}
+	if activeSession == nil {
+		// Ensure the very first /users/@me call matches this host's real OS/device fingerprint.
+		apiClient.SetFingerprint(device.Fingerprint)
+		apiClient.SetLocale(device.SystemLocale, device.Timezone)
+	}
+	if len(apiClient.ExportCookies()) == 0 {
+		if warmErr := apiClient.WarmupCookies(ctx); warmErr == nil {
+			if n := len(apiClient.ExportCookies()); n > 0 {
+				fmt.Printf("[+] Acquired %d initial Discord cookies via CookieJar\n", n)
+			}
+		}
+	}
 
 	// 2.5. Build regional sweep targets from CLI flags. The local egress is always
 	// included; regional proxies add real cross-region quest coverage because
@@ -226,38 +273,40 @@ func main() {
 
 	// 3.6. Device identity: pin one consistent, self-consistent fingerprint to
 	// the account instead of a hardcoded one shared by every installation.
-	device := identity.Detect()
-	if strings.EqualFold(cfg.Fingerprint, "legacy") {
-		device.Fingerprint = api.DefaultFingerprint()
-		device.Fingerprint.SystemLocale = device.SystemLocale
-		device.Notes = append(device.Notes, "legacy mode: fingerprint values are fixed, not derived from this machine")
-	}
+	// Skip overwriting when running an explicit Method 2 browser-import session
+	// so the imported Chrome/browser User-Agent and X-Super-Properties stay intact.
 	clientLocale := strings.TrimSpace(user.Locale)
 	if clientLocale == "" {
 		clientLocale = device.SystemLocale
 	}
 
-	var profile *identity.Profile
-	if cfg.ProfileStore {
-		store := identity.NewStore(cfg.CacheDir)
-		loaded, created, profileErr := store.Enforce(user.ID, device)
-		if profileErr != nil {
-			fmt.Fprintf(os.Stderr, "[!] Profile store: %v\n", profileErr)
-		}
-		if loaded != nil {
-			loaded.ClientLocale = clientLocale
-			loaded.Apply(apiClient)
-			profile = loaded
-			printProfileReport(profile, device, created)
-		}
+	if activeSession != nil && activeSession.Source == session.SourceBrowserImport && apiClient.HasBrowserOverride() {
+		fmt.Printf("[+] Identity: preserving imported browser User-Agent & X-Super-Properties (locale=%s)\n", clientLocale)
 	} else {
-		apiClient.SetFingerprint(device.Fingerprint)
-		apiClient.SetLocale(clientLocale, device.Timezone)
-		printProfileReport(nil, device, false)
+		var profile *identity.Profile
+		if cfg.ProfileStore {
+			store := identity.NewStore(cfg.CacheDir)
+			loaded, created, profileErr := store.Enforce(user.ID, device)
+			if profileErr != nil {
+				fmt.Fprintf(os.Stderr, "[!] Profile store: %v\n", profileErr)
+			}
+			if loaded != nil {
+				loaded.ClientLocale = clientLocale
+				loaded.Apply(apiClient)
+				profile = loaded
+				printProfileReport(profile, device, created)
+			}
+		} else {
+			apiClient.SetFingerprint(device.Fingerprint)
+			apiClient.SetLocale(clientLocale, device.Timezone)
+			printProfileReport(nil, device, false)
+		}
 	}
+	syncSessionCookies(activeSessionPath, activeSession, apiClient)
 
 	for {
 		executePass(ctx, cfg, apiClient, user)
+		syncSessionCookies(activeSessionPath, activeSession, apiClient)
 
 		if !cfg.Daemon || cfg.DryRun {
 			break
@@ -276,6 +325,196 @@ func main() {
 			fmt.Printf("\n[⏰] Starting periodic quest scan at %s...\n", time.Now().Format("15:04:05"))
 		}
 	}
+}
+
+func resolveConfiguredDevice(cfg *config.Config) identity.Device {
+	device := identity.Detect()
+	if strings.EqualFold(cfg.Fingerprint, "legacy") {
+		device.Fingerprint = api.DefaultFingerprint()
+		device.Fingerprint.SystemLocale = device.SystemLocale
+		device.Notes = append(device.Notes, "legacy mode: fingerprint values are fixed, not derived from this machine")
+	}
+	return device
+}
+
+func applySessionToClient(apiClient *api.Client, bundle *session.SessionBundle, fallbackDevice identity.Device) {
+	if apiClient == nil || bundle == nil {
+		return
+	}
+	if bundle.BuildNumber > 0 {
+		apiClient.SetBuildNumber(bundle.BuildNumber)
+	}
+	if bundle.Fingerprint != nil {
+		apiClient.SetFingerprint(*bundle.Fingerprint)
+	} else {
+		apiClient.SetFingerprint(fallbackDevice.Fingerprint)
+	}
+	locale := strings.TrimSpace(bundle.Locale)
+	if locale == "" {
+		locale = fallbackDevice.SystemLocale
+	}
+	timezone := strings.TrimSpace(bundle.Timezone)
+	if timezone == "" {
+		timezone = fallbackDevice.Timezone
+	}
+	apiClient.SetLocale(locale, timezone)
+
+	if cookies := bundle.ToHTTPCookies(); len(cookies) > 0 {
+		apiClient.SetCookies(cookies)
+	}
+	if strings.TrimSpace(bundle.UserAgent) != "" || strings.TrimSpace(bundle.SuperPropertiesRaw) != "" {
+		apiClient.SetBrowserOverride(bundle.UserAgent, bundle.SuperPropertiesRaw)
+	}
+}
+
+func syncSessionCookies(path string, bundle *session.SessionBundle, apiClient *api.Client) {
+	if path == "" || bundle == nil || apiClient == nil {
+		return
+	}
+	live := apiClient.ExportCookies()
+	if len(live) == 0 {
+		return
+	}
+	updated := session.CookiesFromHTTP(live, bundle.Cookies)
+	if cookiesEqual(bundle.Cookies, updated) {
+		return
+	}
+	bundle.Cookies = updated
+	if err := session.SaveSession(path, bundle); err != nil {
+		fmt.Fprintf(os.Stderr, "[!] Failed updating session cookies at %s: %v\n", path, err)
+	}
+}
+
+func cookiesEqual(a, b []session.CookieRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byName := make(map[string]string, len(a))
+	for _, c := range a {
+		byName[c.Name] = c.Value
+	}
+	for _, c := range b {
+		if val, ok := byName[c.Name]; !ok || val != c.Value {
+			return false
+		}
+	}
+	return true
+}
+
+func runLoginQRMode(ctx context.Context, cfg *config.Config) error {
+	fmt.Println(i18n.M().ScrapingCDN)
+	buildNumber := api.FetchLatestBuildNumber()
+	fmt.Printf(i18n.M().ActiveBuild, buildNumber)
+
+	device := resolveConfiguredDevice(cfg)
+	apiClient := api.NewClient("", buildNumber)
+	apiClient.SetFingerprint(device.Fingerprint)
+	apiClient.SetLocale(device.SystemLocale, device.Timezone)
+
+	fmt.Println("[*] Đang khởi tạo CookieJar từ Discord trước khi tạo QR...")
+	if err := apiClient.WarmupCookies(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "[!] Cảnh báo warmup cookie thất bại: %v (vẫn tiếp tục QR login)\n", err)
+	} else {
+		fmt.Printf("[+] CookieJar đã nhận %d cookie ban đầu.\n", len(apiClient.ExportCookies()))
+	}
+
+	res, err := auth.RunRemoteAuthQR(ctx, auth.RemoteAuthConfig{
+		UserAgent:      device.Fingerprint.UserAgent(),
+		ExchangeTicket: apiClient.ExchangeRemoteAuthTicket,
+		Output:         os.Stdout,
+	})
+	if err != nil {
+		return err
+	}
+
+	apiClient.SetToken(res.Token)
+	user, err := apiClient.ValidateToken(ctx)
+	if err != nil {
+		return fmt.Errorf("token minted via QR failed /users/@me validation: %w", err)
+	}
+
+	locale := strings.TrimSpace(user.Locale)
+	if locale == "" {
+		locale = device.SystemLocale
+	}
+	fp := device.Fingerprint
+	targetPath := session.TargetSessionPath(cfg.SessionPath, cfg.CacheDir)
+	bundle := &session.SessionBundle{
+		Source:      session.SourceRemoteAuthQR,
+		Token:       res.Token,
+		Cookies:     session.CookiesFromHTTP(apiClient.ExportCookies(), nil),
+		Fingerprint: &fp,
+		BuildNumber: buildNumber,
+		Locale:      locale,
+		Timezone:    device.Timezone,
+		AccountID:   user.ID,
+		Username:    user.Username,
+	}
+	if err := session.SaveSession(targetPath, bundle); err != nil {
+		return fmt.Errorf("save session bundle: %w", err)
+	}
+	if cfg.ProfileStore {
+		_, _, _ = identity.NewStore(cfg.CacheDir).Enforce(user.ID, device)
+	}
+
+	fmt.Printf("\n[+] Đăng nhập QR thành công cho %s (ID: %s)\n", user.Username, user.ID)
+	fmt.Printf("[+] Token (masked): %s | Cookies lưu kèm: %d\n", config.MaskToken(res.Token), len(bundle.Cookies))
+	fmt.Printf("[+] Đã lưu Session Bundle (0600) tại: %s\n", targetPath)
+	return nil
+}
+
+func runImportSessionMode(ctx context.Context, cfg *config.Config) error {
+	bundle, err := session.ImportSessionFile(cfg.ImportSession)
+	if err != nil {
+		return err
+	}
+
+	buildNumber := bundle.BuildNumber
+	if buildNumber <= 0 {
+		fmt.Println(i18n.M().ScrapingCDN)
+		buildNumber = api.FetchLatestBuildNumber()
+	}
+
+	device := resolveConfiguredDevice(cfg)
+	apiClient := api.NewClient(bundle.Token, buildNumber)
+	applySessionToClient(apiClient, bundle, device)
+
+	if len(apiClient.ExportCookies()) == 0 {
+		if warmErr := apiClient.WarmupCookies(ctx); warmErr != nil {
+			fmt.Fprintf(os.Stderr, "[!] Cảnh báo warmup cookie thất bại: %v\n", warmErr)
+		}
+	}
+
+	user, err := apiClient.ValidateToken(ctx)
+	if err != nil {
+		return fmt.Errorf("imported session failed /users/@me validation: %w", err)
+	}
+
+	bundle.AccountID = user.ID
+	bundle.Username = user.Username
+	bundle.BuildNumber = buildNumber
+	if bundle.Locale == "" {
+		if strings.TrimSpace(user.Locale) != "" {
+			bundle.Locale = strings.TrimSpace(user.Locale)
+		} else {
+			bundle.Locale = device.SystemLocale
+		}
+	}
+	if bundle.Timezone == "" {
+		bundle.Timezone = device.Timezone
+	}
+	bundle.Cookies = session.CookiesFromHTTP(apiClient.ExportCookies(), bundle.Cookies)
+
+	targetPath := session.TargetSessionPath(cfg.SessionPath, cfg.CacheDir)
+	if err := session.SaveSession(targetPath, bundle); err != nil {
+		return fmt.Errorf("save imported session bundle: %w", err)
+	}
+
+	fmt.Printf("\n[+] Import phiên trình duyệt thành công cho %s (ID: %s)\n", user.Username, user.ID)
+	fmt.Printf("[+] Token (masked): %s | Cookies: %d | Browser override: %t\n",
+		config.MaskToken(bundle.Token), len(bundle.Cookies), apiClient.HasBrowserOverride())
+	fmt.Printf("[+] Đã lưu Session Bundle (0600) tại: %s\n", targetPath)
+	return nil
 }
 
 // discoverQuests runs the regional sweep and merges the last known good

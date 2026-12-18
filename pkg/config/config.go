@@ -11,6 +11,7 @@ import (
 
 	"discord-quest-completer/pkg/i18n"
 	"discord-quest-completer/pkg/identity"
+	"discord-quest-completer/pkg/session"
 )
 
 // Config represents the application runtime configuration.
@@ -45,6 +46,9 @@ type Config struct {
 	Jitter        float64
 	ProfileStore  bool
 	PresenceGuard bool
+	LoginQR       bool
+	ImportSession string
+	SessionPath   string
 }
 
 // ParseHypeSquadAction parses a user string for HypeSquad House enrollment/leaving.
@@ -265,6 +269,9 @@ func LoadConfig() (*Config, error) {
 	flag.Float64Var(&cfg.Jitter, "jitter", 0.15, "Timing jitter as a fraction of each delay, e.g. 0.15 for +-15% (0 disables jitter)")
 	flag.BoolVar(&cfg.ProfileStore, "profile-store", true, "Store one stable device profile per account, sealed with DPAPI on Windows")
 	flag.BoolVar(&cfg.PresenceGuard, "presence-guard", true, "Pause desktop-game spoofing while you are actually playing another game or using a full-screen app")
+	flag.BoolVar(&cfg.LoginQR, "login-qr", false, "Authenticate this host via Discord Remote Auth v2 QR code and save .session.json")
+	flag.StringVar(&cfg.ImportSession, "import-session", "", "Import a browser session JSON export (token, cookies, user_agent, x_super_properties) into .session.json")
+	flag.StringVar(&cfg.SessionPath, "session", "", "Custom path to persistent .session.json bundle")
 
 	// Internal stub mode flags (used when spawned as a spoofed game process)
 	flag.BoolVar(&cfg.RunStub, "stub", false, "Internal stub mode: run as dummy game process")
@@ -285,15 +292,36 @@ func LoadConfig() (*Config, error) {
 	// MaxBadge is enabled if neither flag disabled it
 	cfg.MaxBadge = maxBadgeFlag && badgesFlag
 
-	token, err := ResolveToken(tokenFlag)
+	if cfg.CacheDir == "" {
+		cfg.CacheDir = DefaultCacheDir()
+	}
+
+	// Interactive bootstrap modes mint or import a new .session.json without requiring an old token.
+	if cfg.LoginQR || strings.TrimSpace(cfg.ImportSession) != "" {
+		return cfg, nil
+	}
+
+	token, err := resolveTokenOrSession(tokenFlag, cfg.SessionPath, cfg.CacheDir)
 	if err != nil {
 		return nil, err
 	}
 	cfg.Token = token
 
-	if cfg.CacheDir == "" {
-		cfg.CacheDir = DefaultCacheDir()
+	return cfg, nil
+}
+
+// resolveTokenOrSession honors explicit CLI/env tokens first, then falls back
+// to an existing .session.json bundle before prompting or checking legacy vaults/.token.
+func resolveTokenOrSession(cliToken, explicitSessionPath, cacheDir string) (string, error) {
+	if strings.TrimSpace(cliToken) != "" || strings.TrimSpace(os.Getenv("DISCORD_TOKEN")) != "" {
+		return ResolveToken(cliToken)
 	}
 
-	return cfg, nil
+	if existingSession := session.FindExistingSession(explicitSessionPath, cacheDir); existingSession != "" {
+		if bundle, err := session.LoadSession(existingSession); err == nil && bundle.Token != "" {
+			return bundle.Token, nil
+		}
+	}
+
+	return ResolveToken(cliToken)
 }

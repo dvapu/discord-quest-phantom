@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,18 +19,20 @@ import (
 
 // Client handles authenticated requests to Discord REST API endpoints.
 type Client struct {
-	httpClient  *http.Client
-	transport   *RegionTransport
-	apiBase     string
-	token       string
-	timezone    string
-	buildNumber int
-	locale      string
-	fp          Fingerprint
-	stateMu     sync.RWMutex
-	fpMu        sync.RWMutex
-	propsMu     sync.Mutex
-	propsCache  map[string]string
+	httpClient            *http.Client
+	transport             *RegionTransport
+	apiBase               string
+	token                 string
+	timezone              string
+	buildNumber           int
+	locale                string
+	fp                    Fingerprint
+	browserUAOverride     string
+	rawSuperPropsOverride string
+	stateMu               sync.RWMutex
+	fpMu                  sync.RWMutex
+	propsMu               sync.Mutex
+	propsCache            map[string]string
 }
 
 // BuildSuperPropertiesWithLocale produces a base64-encoded client fingerprint
@@ -44,62 +48,109 @@ func BuildSuperProperties(buildNumber int) string {
 
 // FetchLatestBuildNumber scrapes Discord CDN to discover the current client_build_number.
 func FetchLatestBuildNumber() int {
-	const fallback = 626571
 	client := &http.Client{Timeout: 15 * time.Second}
-	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+	return fetchLatestBuildNumberFromURLs(
+		client,
+		"https://discord.com/assets/version.stable.json",
+		"https://discord.com/app",
+		"https://discord.com/assets/",
+	)
+}
 
-	req, err := http.NewRequest("GET", "https://discord.com/app", nil)
+var (
+	reAssetPattern = regexp.MustCompile(`/assets/([a-zA-Z0-9._-]+\.js)`)
+	reBuildPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`buildNumber["'\s:]+["'\s]*(\d{5,7})`),
+		regexp.MustCompile(`"(?:client_build_number|build_number)"\s*:\s*(\d{5,7})`),
+		regexp.MustCompile(`build_number["'\s:]+["'\s]*(\d{5,7})`),
+	}
+)
+
+func fetchLatestBuildNumberFromURLs(client *http.Client, versionURL, appURL, assetBaseURL string) int {
+	const fallback = 697750
+	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+	// 1. Fast path: check version.stable.json if available.
+	if versionURL != "" {
+		if req, err := http.NewRequest("GET", versionURL, nil); err == nil {
+			req.Header.Set("User-Agent", ua)
+			if resp, err := client.Do(req); err == nil {
+				body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+				resp.Body.Close()
+				if readErr == nil && resp.StatusCode == http.StatusOK {
+					var parsed map[string]interface{}
+					if json.Unmarshal(body, &parsed) == nil {
+						for _, key := range []string{"client_build_number", "build_number", "buildNumber"} {
+							if v, ok := parsed[key]; ok {
+								switch num := v.(type) {
+								case float64:
+									if int(num) >= 100000 {
+										return int(num)
+									}
+								case string:
+									if bn, err := strconv.Atoi(strings.TrimSpace(num)); err == nil && bn >= 100000 {
+										return bn
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Fallback: scrape /app HTML and inspect recent JS asset chunks.
+	req, err := http.NewRequest("GET", appURL, nil)
 	if err != nil {
 		return fallback
 	}
 	req.Header.Set("User-Agent", ua)
 
 	resp, err := client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
+	if err != nil {
 		return fallback
 	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
 		return fallback
 	}
 	bodyStr := string(bodyBytes)
 
-	reAsset := regexp.MustCompile(`/assets/([a-f0-9]+)\.js`)
-	matches := reAsset.FindAllStringSubmatch(bodyStr, -1)
+	matches := reAssetPattern.FindAllStringSubmatch(bodyStr, -1)
 	if len(matches) == 0 {
 		return fallback
 	}
 
-	reBuild := regexp.MustCompile(`buildNumber["\s:]+["\s]*(\d{5,7})`)
-	startIdx := len(matches) - 5
+	startIdx := len(matches) - 8
 	if startIdx < 0 {
 		startIdx = 0
 	}
 
 	for i := len(matches) - 1; i >= startIdx; i-- {
-		assetHash := matches[i][1]
-		assetReq, err := http.NewRequest("GET", "https://discord.com/assets/"+assetHash+".js", nil)
+		assetFile := matches[i][1]
+		assetReq, err := http.NewRequest("GET", strings.TrimRight(assetBaseURL, "/")+"/"+assetFile, nil)
 		if err != nil {
 			continue
 		}
 		assetReq.Header.Set("User-Agent", ua)
 
 		assetResp, err := client.Do(assetReq)
+		if err != nil {
+			continue
+		}
+		assetBody, err := io.ReadAll(io.LimitReader(assetResp.Body, 8*1024*1024))
+		assetResp.Body.Close()
 		if err != nil || assetResp.StatusCode != http.StatusOK {
 			continue
 		}
 
-		assetBody, err := io.ReadAll(assetResp.Body)
-		assetResp.Body.Close()
-		if err != nil {
-			continue
-		}
-
-		if buildMatch := reBuild.FindSubmatch(assetBody); len(buildMatch) > 1 {
-			if bn, err := strconv.Atoi(string(buildMatch[1])); err == nil && bn > 0 {
-				return bn
+		for _, reBuild := range reBuildPatterns {
+			if buildMatch := reBuild.FindSubmatch(assetBody); len(buildMatch) > 1 {
+				if bn, err := strconv.Atoi(string(buildMatch[1])); err == nil && bn >= 100000 {
+					return bn
+				}
 			}
 		}
 	}
@@ -107,15 +158,17 @@ func FetchLatestBuildNumber() int {
 	return fallback
 }
 
-// NewClient initializes a new Discord API client with realistic headers and specified build number.
+// NewClient initializes a new Discord API client with realistic headers,
+// a persistent cookie jar, and the specified build number.
 func NewClient(token string, buildNumber int) *Client {
 	if buildNumber <= 0 {
-		buildNumber = 626571
+		buildNumber = 697750
 	}
 	regionTransport := NewRegionTransport()
+	jar, _ := cookiejar.New(nil)
 	fp := DefaultFingerprint()
 	return &Client{
-		httpClient:  &http.Client{Timeout: 20 * time.Second, Transport: regionTransport},
+		httpClient:  &http.Client{Timeout: 20 * time.Second, Transport: regionTransport, Jar: jar},
 		transport:   regionTransport,
 		apiBase:     "https://discord.com/api/v9",
 		token:       token,
@@ -125,6 +178,207 @@ func NewClient(token string, buildNumber int) *Client {
 		buildNumber: buildNumber,
 		propsCache:  make(map[string]string),
 	}
+}
+
+// SetToken replaces the authorization token used by subsequent requests.
+func (c *Client) SetToken(token string) {
+	c.stateMu.Lock()
+	c.token = token
+	c.stateMu.Unlock()
+}
+
+// SetBuildNumber updates client_build_number and clears cached super-properties.
+func (c *Client) SetBuildNumber(buildNumber int) {
+	if buildNumber <= 0 {
+		return
+	}
+	c.stateMu.Lock()
+	c.buildNumber = buildNumber
+	c.stateMu.Unlock()
+
+	c.propsMu.Lock()
+	c.propsCache = make(map[string]string)
+	c.propsMu.Unlock()
+}
+
+// SetBrowserOverride installs an exact User-Agent and base64 X-Super-Properties
+// captured from a browser session (Method 2), bypassing synthetic desktop headers.
+func (c *Client) SetBrowserOverride(userAgent, rawSuperProperties string) {
+	c.fpMu.Lock()
+	c.browserUAOverride = strings.TrimSpace(userAgent)
+	c.rawSuperPropsOverride = strings.TrimSpace(rawSuperProperties)
+	c.fpMu.Unlock()
+}
+
+// HasBrowserOverride reports whether browser-imported User-Agent or
+// X-Super-Properties overrides are currently active.
+func (c *Client) HasBrowserOverride() bool {
+	c.fpMu.RLock()
+	defer c.fpMu.RUnlock()
+	return c.browserUAOverride != "" || c.rawSuperPropsOverride != ""
+}
+
+func (c *Client) cookieRootURL() *url.URL {
+	c.stateMu.RLock()
+	base := c.apiBase
+	c.stateMu.RUnlock()
+	if parsed, err := url.Parse(base); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+		return &url.URL{Scheme: parsed.Scheme, Host: parsed.Host, Path: "/"}
+	}
+	return &url.URL{Scheme: "https", Host: "discord.com", Path: "/"}
+}
+
+// SetCookies installs cookies into the client's CookieJar for Discord endpoints.
+func (c *Client) SetCookies(cookies []*http.Cookie) {
+	if c.httpClient == nil || c.httpClient.Jar == nil || len(cookies) == 0 {
+		return
+	}
+	u := c.cookieRootURL()
+	normalized := make([]*http.Cookie, 0, len(cookies))
+	isDiscordHost := strings.EqualFold(u.Hostname(), "discord.com") || strings.HasSuffix(strings.ToLower(u.Hostname()), ".discord.com")
+	for _, ck := range cookies {
+		if ck == nil || ck.Name == "" {
+			continue
+		}
+		cloned := *ck
+		if !isDiscordHost {
+			// Allow httptest.Server unit tests on 127.0.0.1 over HTTP to receive cookies.
+			cloned.Domain = ""
+			cloned.Secure = false
+		} else if strings.HasPrefix(cloned.Name, "__Secure-") || strings.HasPrefix(cloned.Name, "__Host-") || cloned.Name == "__dcfduid" || cloned.Name == "__sdcfduid" {
+			cloned.Secure = true
+		}
+		normalized = append(normalized, &cloned)
+	}
+	if len(normalized) > 0 {
+		c.httpClient.Jar.SetCookies(u, normalized)
+	}
+}
+
+// ExportCookies returns the cookies currently held in the client's CookieJar.
+func (c *Client) ExportCookies() []*http.Cookie {
+	if c.httpClient == nil || c.httpClient.Jar == nil {
+		return nil
+	}
+	return c.httpClient.Jar.Cookies(c.cookieRootURL())
+}
+
+// WarmupCookies requests Discord's web app entrypoint without Authorization so
+// the CookieJar captures initial tracking/session cookies (__dcfduid, __sdcfduid).
+func (c *Client) WarmupCookies(ctx context.Context) error {
+	root := c.cookieRootURL()
+	target := strings.TrimRight(root.String(), "/") + "/app"
+	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
+	if err != nil {
+		return fmt.Errorf("create warmup request: %w", err)
+	}
+
+	locale, timezone := c.requestSettings(ctx)
+	c.fpMu.RLock()
+	fp := c.fp
+	uaOverride := c.browserUAOverride
+	rawPropsOverride := c.rawSuperPropsOverride
+	c.fpMu.RUnlock()
+
+	ua := fp.UserAgent()
+	if uaOverride != "" {
+		ua = uaOverride
+	}
+	superProps := c.superPropsFor(locale)
+	if rawPropsOverride != "" {
+		superProps = rawPropsOverride
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", acceptLanguageFor(locale))
+	req.Header.Set("X-Super-Properties", superProps)
+	req.Header.Set("X-Discord-Locale", locale)
+	req.Header.Set("X-Discord-Timezone", timezone)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("warmup request failed: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512*1024))
+	resp.Body.Close()
+
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("warmup returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// ExchangeRemoteAuthTicket exchanges a Discord Remote Auth v2 login ticket for
+// an RSA-OAEP encrypted Discord user token over the client's shared CookieJar.
+func (c *Client) ExchangeRemoteAuthTicket(ctx context.Context, ticket string) (string, error) {
+	if strings.TrimSpace(ticket) == "" {
+		return "", fmt.Errorf("empty remote auth ticket")
+	}
+	bodyBytes, err := json.Marshal(struct {
+		Ticket string `json:"ticket"`
+	}{Ticket: ticket})
+	if err != nil {
+		return "", fmt.Errorf("encode remote auth login payload: %w", err)
+	}
+
+	c.stateMu.RLock()
+	apiBase := c.apiBase
+	c.stateMu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, "POST", apiBase+"/users/@me/remote-auth/login", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", fmt.Errorf("create remote auth login request: %w", err)
+	}
+
+	locale, timezone := c.requestSettings(ctx)
+	c.fpMu.RLock()
+	fp := c.fp
+	uaOverride := c.browserUAOverride
+	rawPropsOverride := c.rawSuperPropsOverride
+	c.fpMu.RUnlock()
+
+	ua := fp.UserAgent()
+	if uaOverride != "" {
+		ua = uaOverride
+	}
+	superProps := c.superPropsFor(locale)
+	if rawPropsOverride != "" {
+		superProps = rawPropsOverride
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("X-Super-Properties", superProps)
+	req.Header.Set("X-Discord-Locale", locale)
+	req.Header.Set("X-Discord-Timezone", timezone)
+	req.Header.Set("Accept-Language", acceptLanguageFor(locale))
+	req.Header.Set("Origin", "https://discord.com")
+	req.Header.Set("Referer", "https://discord.com/login")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("remote auth ticket exchange failed: %w", err)
+	}
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	if err != nil {
+		return "", fmt.Errorf("read remote auth login response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("remote auth login returned HTTP %d: %s", resp.StatusCode, truncateBody(respBytes))
+	}
+
+	var parsed struct {
+		EncryptedToken string `json:"encrypted_token"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return "", fmt.Errorf("parse remote auth login json: %w", err)
+	}
+	if strings.TrimSpace(parsed.EncryptedToken) == "" {
+		return "", fmt.Errorf("remote auth login response missing encrypted_token")
+	}
+	return parsed.EncryptedToken, nil
 }
 
 // SetFingerprint replaces the device identity used by every authenticated
@@ -194,7 +448,9 @@ func (c *Client) SetLocale(locale, timezone string) {
 
 // SetAPIBaseForTesting overrides apiBase for unit tests using httptest.Server.
 func (c *Client) SetAPIBaseForTesting(url string) {
+	c.stateMu.Lock()
 	c.apiBase = url
+	c.stateMu.Unlock()
 }
 
 // requestSettings resolves the effective locale/timezone for one request.
@@ -230,6 +486,10 @@ func (c *Client) requestSettings(ctx context.Context) (string, string) {
 
 // superPropsFor caches the base64 client fingerprint per locale.
 func (c *Client) superPropsFor(locale string) string {
+	c.stateMu.RLock()
+	bn := c.buildNumber
+	c.stateMu.RUnlock()
+
 	c.propsMu.Lock()
 	defer c.propsMu.Unlock()
 	if c.propsCache == nil {
@@ -241,19 +501,37 @@ func (c *Client) superPropsFor(locale string) string {
 	c.fpMu.RLock()
 	fp := c.fp
 	c.fpMu.RUnlock()
-	props := fp.SuperProperties(c.buildNumber, locale)
+	props := fp.SuperProperties(bn, locale)
 	c.propsCache[locale] = props
 	return props
 }
 
 func (c *Client) setHeaders(req *http.Request) {
 	locale, timezone := c.requestSettings(req.Context())
-	fp := c.Fingerprint()
-	req.Header.Set("Authorization", c.token)
+	c.stateMu.RLock()
+	token := c.token
+	c.stateMu.RUnlock()
+
+	c.fpMu.RLock()
+	fp := c.fp
+	uaOverride := c.browserUAOverride
+	rawPropsOverride := c.rawSuperPropsOverride
+	c.fpMu.RUnlock()
+
+	ua := fp.UserAgent()
+	if uaOverride != "" {
+		ua = uaOverride
+	}
+	superProps := c.superPropsFor(locale)
+	if rawPropsOverride != "" {
+		superProps = rawPropsOverride
+	}
+
+	req.Header.Set("Authorization", token)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("User-Agent", fp.UserAgent())
-	req.Header.Set("X-Super-Properties", c.superPropsFor(locale))
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("X-Super-Properties", superProps)
 	req.Header.Set("X-Discord-Locale", locale)
 	req.Header.Set("X-Discord-Timezone", timezone)
 	req.Header.Set("Accept-Language", acceptLanguageFor(locale))
