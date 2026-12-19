@@ -1,6 +1,6 @@
 <div align="center">
 
-# 👻 Discord Quest Phantom v1.2.0
+# 👻 Discord Quest Phantom v1.3.0
 ### *Công cụ tự động hoàn thành Discord Quest & Tối ưu Huy hiệu đa nền tảng cho Windows & Linux (x64 / ARM64)*
 
 [![GitHub Release](https://img.shields.io/github/v/release/dvapu/discord-quest-phantom?color=7289da&style=flat-square)](https://github.com/dvapu/discord-quest-phantom/releases)
@@ -22,12 +22,18 @@
 > **TÔI SẼ KHÔNG CHỊU TRÁCH NHIỆM / USE AT YOUR OWN RISK.**
 > Phần mềm này được phát triển hoàn toàn phục vụ cho mục đích học tập, giáo dục và nghiên cứu giao thức mạng. Việc sử dụng công cụ tự động hóa có thể vi phạm Điều khoản Dịch vụ (ToS) của Discord. Tác giả không chịu bất kỳ trách nhiệm nào đối với bất kỳ rủi ro, cảnh báo, giới hạn tính năng hay việc tài khoản bị đình chỉ/ban. Bạn hoàn toàn tự chịu trách nhiệm khi quyết định sử dụng.
 
+> [!CAUTION]
+> ### 🚨 Các phiên bản cũ đã lỗi (Bản cập nhật API Discord ngày 18/12/2026)
+> **Mọi phiên bản cũ (`<= v1.2.0`) đã không còn hoạt động ổn định** (`HTTP 401: Unauthorized` / bị đá văng phiên đăng nhập ngay lập tức). Do **bản cập nhật API và cơ chế gắn kết Auth Session / Cookie ngày 18/12/2026 của Discord**, việc dán token trần (thiếu cặp cookie `__dcfduid` / `__sdcfduid` và sai lệch dấu vân tay thiết bị) sẽ khiến Discord thu hồi token và đăng xuất luôn phiên trình duyệt gốc.
+>
+> **Vui lòng nâng cấp lên `v1.3.0`** và đăng nhập qua **`-login-qr`** (khuyên dùng) hoặc **`-import-session`**.
+
 ---
 
 ```
                         ┌────────────────────────────────────────────────────────┐
-                        │              DISCORD QUEST PHANTOM 👻 v1.2.0           │
-                        │   Quét Đa Vùng · Chạy Song Song · Tối Ưu Huy Hiệu      │
+                        │              DISCORD QUEST PHANTOM 👻 v1.3.0           │
+                        │   Remote Auth QR · CookieJar Session · Chạy Song Song  │
                         └───────────────────────────┬────────────────────────────┘
                                                     │
                                      Bộ Điều Phối Trung Tâm
@@ -53,7 +59,25 @@
 
 ---
 
-## 🚀 Các Tính Năng Đột Phá Mới Trong Bản v1.2.0
+## 🚀 Các Tính Năng Mới Trong Bản v1.3.0 (Sửa Lỗi Update API 18/12/2026)
+
+1. **📱 Đăng nhập QR trực tiếp qua Discord Remote Auth v2 (`-login-qr`, Khuyên dùng)**:
+   - Viết hoàn toàn bằng Go stdlib (`wss://remote-auth-gateway.discord.gg/?v=2` + RSA-2048 OAEP SHA-256 trong `pkg/auth/`).
+   - Tự hiện **mã QR ngay trên terminal** (Version 5-L) kèm link dự phòng `https://discord.com/ra/...`.
+   - Cấp **Auth Session độc lập** gắn trực tiếp với IP, `CookieJar` và dấu vân tay của chính máy chạy (không đụng chạm hay đá phiên Chrome trên Windows).
+2. **📦 Import phiên trình duyệt dự phòng (`-import-session <file>`)**:
+   - Đọc file JSON xuất từ Chrome (`token`, `cookie_header` hoặc `cookies`, `user_agent`, `x-super-properties`, `locale`, `timezone`) và giữ nguyên header gốc (`SameSite=no_restriction`, `Expires`, tự cắt `Bearer `, lọc chỉ cookie `discord.com`).
+3. **🔐 Lưu trữ Session Bundle (`.session.json`, quyền `0600`) & `-session <path>`**:
+   - Lưu đồng bộ `token`, cookie xoay vòng (`__dcfduid`, `__sdcfduid`, ...), vân tay thiết bị / browser override, `build_number`, locale và timezone bằng ghi atomic (`CreateTemp` + `fsync` + `rename`).
+   - Tự động ưu tiên nạp `.session.json` thay cho `.token` cũ và tự đồng bộ lại cookie mỗi khi Discord xoay cookie.
+4. **🔄 Sửa bộ cào `client_build_number` từ Discord CDN**:
+   - Ưu tiên đọc `version.stable.json` + regex mới (fallback `697750`, thực tế lấy được `698700`).
+5. **🛡️ Gia cố WebSocket RFC 6455 & CookieJar**:
+   - Vẫn 0 dependency ngoài (100% Go stdlib). Chống desync frame khi hủy context (`context.AfterFunc`), chống deadlock `Close()`/heartbeat, giới hạn fragment 4MB, chuẩn hóa frame RFC 6455 và bảo toàn cookie khi jar rỗng hoặc khác path `/`.
+
+---
+
+## 🚀 Các Tính Năng Đột Phá Từ Bản v1.2.0
 
 1. **🪪 Danh tính thiết bị nhất quán cho từng tài khoản (`-fingerprint`, `-profile-store`)**:
    - OS build, bản Discord client / Electron / Chromium / native build, locale hệ thống và timezone đều lấy từ một nguồn duy nhất và được ghim theo tài khoản, thay vì dùng chung một fingerprint cứng cho mọi máy.
@@ -140,13 +164,13 @@
    - Không cần cài Python, không phụ thuộc Discord Desktop!
 
 ### Cho Người Dùng Linux / VPS / Armbian / Raspberry Pi (Chạy Ngầm 24/7):
-Chạy một lệnh duy nhất sau trên terminal Linux để tải bản build tĩnh phù hợp với kiến trúc CPU và chạy ngầm liên tục:
+Chạy lệnh sau để tải bản build tĩnh mới nhất (`v1.3.0`), đăng nhập QR trực tiếp trên máy và chạy ngầm 24/7:
 ```bash
 mkdir -p ~/discord-quest && cd ~/discord-quest && \
 ARCH=$(uname -m | sed 's/x86_64/amd64/' | sed 's/aarch64/arm64/') && \
-curl -sSL "https://github.com/dvapu/discord-quest-phantom/releases/download/v1.2.0/discord-quest-phantom-linux-${ARCH}.tar.gz" | tar -xz && \
+curl -sSL "https://github.com/dvapu/discord-quest-phantom/releases/download/v1.3.0/discord-quest-phantom-linux-${ARCH}.tar.gz" | tar -xz && \
 chmod +x discord-quest-phantom && \
-echo "DAN_TOKEN_CUA_BAN_VAO_DAY" > .token && \
+./discord-quest-phantom -login-qr -keep-open=false && \
 nohup ./discord-quest-phantom -daemon -poll 15m -portal=false > quest.log 2>&1 &
 ```
 
@@ -196,6 +220,9 @@ systemctl daemon-reload && systemctl enable --now discord-quest-phantom
 | `-spoofer` | `false` | Bật chế độ giả lập tiến trình game (cần mở Discord Desktop) |
 | `-lang` | `auto` | Ngôn ngữ giao diện: `auto`, `vi`, `en` |
 | `-dry-run` | `false` | Chỉ quét và hiển thị danh sách quest, không gửi lệnh cày |
+| `-login-qr` | `false` | Đăng nhập trực tiếp qua mã QR Discord Remote Auth v2 và lưu `.session.json` (`0600`) |
+| `-import-session` | `""` | Import file JSON phiên trình duyệt (`token`, `cookies`/`cookie_header`, `user_agent`, `x-super-properties`) vào `.session.json` |
+| `-session` | auto | Đường dẫn tùy chỉnh tới file `.session.json` (tự ưu tiên hơn `.token` cũ) |
 | `-token` | `""` | Truyền trực tiếp Discord token qua tham số |
 
 ---
@@ -243,6 +270,7 @@ Những gì cơ chế quét đảm bảo:
 
 | Hiện tượng | Nguyên nhân | Cách xử lý |
 |---|---|---|
+| `HTTP 401: Unauthorized` ngay sau khi dán token từ Chrome | Dùng bản cũ `<= v1.2.0` hoặc token trần thiếu cookie `__dcfduid`/`__sdcfduid` & sai vân tay (sau update API 18/12/2026) | Nâng cấp lên `v1.3.0` và chạy `-login-qr -keep-open=false` (khuyên dùng) hoặc `-import-session <file>` |
 | Thấy ít quest hơn bạn bè ở nước khác; quest vùng không bao giờ xuất hiện | Điều kiện quest theo IP gửi request, không theo locale | Thêm proxy đúng vùng bằng `-proxy` / `-proxy-file`; Phantom sẽ hợp nhất góc nhìn địa phương và proxy |
 | Dòng `HTTP 429: rate limited` khi quét | Discord chỉ cho burst rất nhỏ ở `/quests/@me` | Giữ giãn cách mặc định hoặc tăng `-sweep-pacing`; giảm số proxy hoặc poll thưa hơn |
 | Thông báo `QUEST ACCESS SUSPENDED` / bị chặn nhận quest | Discord tạm khóa quest trên tài khoản (do cơ chế chống automation) | Chờ tới mốc thời gian được in ra; tool cố ý dừng thay vì thử lại |
@@ -269,12 +297,14 @@ discord-quest-phantom/
 │   ├── completer/main.go       # Bộ điều phối trung tâm (quét vùng + Parallel Runner + Spoofer)
 │   └── test_regions/main.go    # Benchmark quét vùng/proxy (nhiều lượt, quest độc quyền, xuất JSON)
 ├── pkg/
-│   ├── api/                    # REST client, động cơ quét vùng, cào CDN Build, Video & Heartbeat
+│   ├── api/                    # REST client, CookieJar, động cơ quét vùng, cào CDN Build, Video & Heartbeat
+│   ├── auth/                   # Discord Remote Auth v2 WebSocket, RSA-OAEP & render mã QR terminal (Go stdlib)
 │   ├── captcha/                # Cổng web giải Captcha mạng LAN nội bộ
-│   ├── config/                 # Quản lý cấu hình & nhận diện Token tự động
+│   ├── config/                 # Quản lý cấu hình & nhận diện Session / Token tự động
 │   ├── i18n/                   # Hệ thống dịch thuật song ngữ (Việt - Anh) 0 dependency
 │   ├── inventory/              # Bản lưu inventory gần nhất (chống mất quest khi mạng lỗi)
 │   ├── scanner/                # Phân loại trạng thái quest & điều phối chu kỳ
+│   ├── session/                # Quản lý `.session.json` (0600 atomic) & import phiên trình duyệt
 │   ├── spoofer/                # Giả lập tiến trình game Win32 & Linux /proc
 │   └── updater/                # Kiểm tra cập nhật tự động từ GitHub Releases
 ├── docs/

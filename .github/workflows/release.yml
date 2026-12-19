@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.2.0)'
+        description: 'Release tag (e.g. v1.3.0)'
         required: true
-        default: 'v1.2.0'
+        default: 'v1.3.0'
 
 permissions:
   contents: write
@@ -137,20 +137,24 @@ jobs:
 
           {
             printf '## Discord Quest Phantom %s\n\n' "$TAG_NAME"
-            printf '### Anti-profiling and consistency\n'
-            printf -- '- **One stable device identity per account** - OS build, Discord client / Electron / Chromium / native build, system locale and timezone come from one source and are pinned per account instead of a shared hardcoded fingerprint. Linux hosts claim x64 so `os_arch` matches the user agent.\n'
-            printf -- '- **`system_locale` stays the OS locale** while `client_locale` / `X-Discord-Locale` follow the account and the sweep target.\n'
-            printf -- '- **Per-account profile store and DPAPI token vault** on Windows; a plaintext `.token` is sealed once and left in place for you to delete.\n'
-            printf -- '- **Presence guard (`-presence-guard`, default on)** - desktop quests run strictly one at a time, pause while you play another game or a full-screen app is active, ride your really-running game instead of starting a second copy, and hold a named mutex while a stub is visible. REST desktop heartbeats pause during full-screen activity when Discord runs locally.\n'
-            printf -- '- **Jittered pacing (`-jitter`, default 0.15)** - bell-shaped delay jitter on heartbeats, retries, enrollment spacing and poll intervals.\n'
-            printf '\n### Improvements\n'
-            printf -- '- Spoofer stub uses an install-shaped path, hard links instead of copying, per-engine window classes, reserved working set and idle CPU noise.\n'
-            printf -- '- Enrollment spacing between auto-enrolls is jittered.\n'
-            printf -- '- New flags: `-fingerprint auto|legacy`, `-profile-store`, `-presence-guard`, `-jitter`, `-cache-dir`. See `docs/ANTI_PROFILING.md`.\n'
+            printf '> **BREAKING CHANGE / OLD VERSIONS BROKEN (December 18, 2026):** All releases up to **v1.2.0** are now broken (`HTTP 401: Unauthorized` / immediate session revocation) due to Discord'\''s **December 18, 2026 API & Auth Session / Cookie binding update**. Reusing a bare token without its paired `__dcfduid`/`__sdcfduid` cookies and matching fingerprint kicks both the tool and your browser session. **Please upgrade to %s and delete older releases.**\n\n' "$TAG_NAME"
+            printf '### What'\''s New in %s\n' "$TAG_NAME"
+            printf -- '- **Method 1 (Recommended) — Built-in Remote Auth v2 QR Login (`-login-qr`)**: Pure Go stdlib WebSocket client (`wss://remote-auth-gateway.discord.gg/?v=2`) with RSA-2048 OAEP SHA-256, terminal UTF-8 QR code renderer (Version 5-L), and `https://discord.com/ra/...` URL fallback. Mints an independent Auth Session bound directly to this host'\''s own IP, `CookieJar`, and fingerprint — without touching your Windows Chrome session.\n'
+            printf -- '- **Method 2 (Fallback) — Browser Session Import (`-import-session <file>`)**: Imports a Chrome/browser JSON export (`token`, `cookie_header` / `cookies`, `user_agent`, `x-super-properties`, `locale`, `timezone`) and preserves the exact browser headers (`SameSite=no_restriction`, `Expires`, `Bearer` stripping, Discord-only cookie filtering).\n'
+            printf -- '- **Persistent Session Bundle (`.session.json`, `0600`) & `-session <path>`**: Stores token, rotated cookies (`__dcfduid`, `__sdcfduid`, etc.), device fingerprint / browser override, locale, and timezone via atomic `CreateTemp` + `fsync` + `rename`. Automatically preferred over legacy `.token` files.\n'
+            printf -- '- **Updated Discord CDN Build Number Resolver**: Checks `version.stable.json` first and uses updated JS chunk regexes (fallback `697750`; verified live `698700`).\n'
+            printf -- '- **Hardened RFC 6455 WebSocket & CookieJar**: Eliminates mid-frame read deadline desync (`context.AfterFunc`), prevents `Close()`/heartbeat write deadlocks, enforces 4MB fragment limits and RFC 6455 frame validation, and preserves existing/scoped cookies across refreshes.\n'
+            printf -- '- **Zero external dependencies**: Still 100%% Go stdlib across Windows x64, Linux x64, and Linux ARM64.\n'
+            printf '\n### Quick Upgrade (Recommended: QR Login)\n'
+            printf '```bash\n'
+            printf './discord-quest-phantom -login-qr -keep-open=false\n'
+            printf '# Scan the terminal QR code (or open the printed https://discord.com/ra/... URL) in Discord mobile.\n'
+            printf '# Then run normally or start your systemd service — .session.json is loaded automatically.\n'
+            printf '```\n'
             printf '\n### Downloads\n'
             printf -- '- Windows x64: `discord-quest-phantom-windows-amd64.zip`\n'
             printf -- '- Linux x64: `discord-quest-phantom-linux-amd64.tar.gz`\n'
-            printf -- '- Linux ARM64: `discord-quest-phantom-linux-arm64.tar.gz`\n'
+            printf -- '- Linux ARM64 (Armbian / Raspberry Pi): `discord-quest-phantom-linux-arm64.tar.gz`\n'
           } > RELEASE_NOTES.md
 
           # Replace a stale/prerelease of the same tag if one already exists.

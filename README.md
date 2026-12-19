@@ -1,6 +1,6 @@
 <div align="center">
 
-# 👻 Discord Quest Phantom v1.2.0
+# 👻 Discord Quest Phantom v1.3.0
 ### *Autonomous Cross-Platform Quest Completer & Badge Maximizer for Windows & Linux (x64 / ARM64)*
 
 [![GitHub Release](https://img.shields.io/github/v/release/dvapu/discord-quest-phantom?color=7289da&style=flat-square)](https://github.com/dvapu/discord-quest-phantom/releases)
@@ -22,12 +22,18 @@
 > **USE AT YOUR OWN RISK.**
 > This software is developed purely for educational, network security, and reverse engineering research purposes. The use of automation tools may violate Discord's Terms of Service (ToS). The authors accept no responsibility or liability for any account warnings, restrictions, or bans resulting from the use of this program.
 
+> [!CAUTION]
+> ### 🚨 Older Versions Broken (December 18, 2026 Discord API Update)
+> **All versions `<= v1.2.0` are now broken** (`HTTP 401: Unauthorized` / immediate session revocation). Following Discord's **December 18, 2026** API and Auth Session / cookie-binding update, copying a bare token without its paired `__dcfduid` / `__sdcfduid` cookies and matching client fingerprint causes Discord to revoke the token immediately and log out the browser session.
+>
+> **Upgrade to `v1.3.0`** and authenticate via **`-login-qr`** (recommended) or **`-import-session`**.
+
 ---
 
 ```
                         ┌────────────────────────────────────────────────────────┐
-                        │              DISCORD QUEST PHANTOM 👻 v1.2.0           │
-                        │   Multi-Region Sweep · Parallel Engine · Badge Maximizer│
+                        │              DISCORD QUEST PHANTOM 👻 v1.3.0           │
+                        │ Remote Auth QR · CookieJar Session · Parallel Engine   │
                         └───────────────────────────┬────────────────────────────┘
                                                     │
                                      Core System Orchestrator
@@ -53,7 +59,25 @@
 
 ---
 
-## 🚀 Key Highlights & New Capabilities in v1.2.0
+## 🚀 What's New in v1.3.0 (Fix for Dec 18, 2026 API Update)
+
+1. **📱 Built-in Remote Auth v2 QR Login (`-login-qr`, Recommended)**:
+   - Pure Go stdlib WebSocket (`wss://remote-auth-gateway.discord.gg/?v=2`) + RSA-2048 OAEP SHA-256 handshake (`pkg/auth/`).
+   - Prints a scannable UTF-8 **QR code right in your terminal** (Version 5-L) plus the fallback `https://discord.com/ra/...` URL.
+   - Mints an **independent Auth Session** bound directly to this host's own IP, `CookieJar`, and device fingerprint — so your Windows Chrome session is never touched or logged out.
+2. **📦 Browser Session Import Fallback (`-import-session <file>`)**:
+   - Imports a Chrome/browser JSON export (`token`, `cookie_header` or `cookies`, `user_agent`, `x-super-properties`, `locale`, `timezone`) and replays the exact browser headers (`SameSite=no_restriction`, `Expires`, `Bearer ` stripping, Discord-only cookie filtering).
+3. **🔐 Persistent Session Bundle (`.session.json`, `0600`) & `-session <path>`**:
+   - Stores token, rotated cookies (`__dcfduid`, `__sdcfduid`, etc.), device fingerprint / browser override, `build_number`, locale, and timezone via atomic `CreateTemp` + `fsync` + `rename` (`pkg/session/`).
+   - Automatically preferred over legacy `.token` files; refreshed cookies are synced back after validation and each pass.
+4. **🔄 Fixed Discord CDN Build Number Resolver**:
+   - Probes `https://discord.com/assets/version.stable.json` first and uses updated JS chunk regexes (fallback raised from `626571` to `697750`; verified live `698700`).
+5. **🛡️ Hardened RFC 6455 WebSocket & CookieJar**:
+   - Zero external dependencies (still 100% Go stdlib). Eliminates mid-frame deadline desync (`context.AfterFunc`), removes `Close()`/heartbeat deadlock risk, validates RFC 6455 frames (4MB fragment cap, UTF-8, close echo), and prevents wiping/losing scoped cookies.
+
+---
+
+## 🚀 Key Highlights from v1.2.0
 
 1. **🪪 Consistent device identity per account (`-fingerprint`, `-profile-store`)**:
    - OS build, Discord client / Electron / Chromium / native build, system locale and timezone are derived from one source and pinned to the account, instead of every installation sharing one hardcoded fingerprint.
@@ -120,9 +144,42 @@ Discord Quests come in multiple task structures. Discord Quest Phantom categoriz
 
 ---
 
-## 🔑 1. How to Retrieve Your Discord Token (F12 DevTools)
+## 🔑 1. Authentication (v1.3.0 — Recommended QR Login & Fallback Import)
 
-### Method 1: Console Tab (Fastest — 1 Line Command)
+### Method 1 (Recommended): Direct QR Login (`-login-qr`)
+Run directly on the machine (Windows or headless Linux/Armbian/VPS) where Phantom will stay running:
+```bash
+# Linux / Armbian / VPS
+./discord-quest-phantom -login-qr -keep-open=false
+
+# Windows (cmd / PowerShell)
+discord-quest-phantom.exe -login-qr -keep-open=false
+```
+1. Phantom warms up a fresh `CookieJar` (`__dcfduid`, `__sdcfduid`), connects to Discord Remote Auth v2, and prints a **QR code** + `https://discord.com/ra/...` URL.
+2. Open **Discord on your phone → Scan QR Code** and tap **Log in**.
+3. Your dedicated session bundle is saved to `.session.json` (`0600`) and automatically loaded on every subsequent run / systemd restart.
+
+### Method 2 (Fallback): Import Browser Session (`-import-session`)
+If QR login is unavailable, export your browser's session headers from DevTools (`F12` → Network → any `/api` request) into a JSON file (e.g. `chrome_session.json`):
+```json
+{
+  "token": "YOUR_AUTHORIZATION_HEADER",
+  "cookie_header": "__dcfduid=...; __sdcfduid=...; cf_clearance=...",
+  "user_agent": "Mozilla/5.0 ...",
+  "x-super-properties": "eyJvcyI6...",
+  "locale": "vi",
+  "timezone": "Asia/Bangkok"
+}
+```
+Then import and verify it:
+```bash
+./discord-quest-phantom -import-session chrome_session.json -keep-open=false
+```
+
+### Legacy Token Retrieval (only if testing raw `.token`)
+> Bare tokens without paired cookies are frequently revoked (`HTTP 401`) after Discord's December 18, 2026 update. Prefer Method 1 or Method 2 above.
+
+#### Console Tab (1 Line Command)
 1. Open your web browser, navigate to [https://discord.com/app](https://discord.com/app), and log into your account.
 2. Press `F12` (or `Ctrl + Shift + I`) to open Developer Tools → Switch to the **Console** tab.
    > 💡 **Console Paste Protection (Self-XSS)**: If your browser blocks pasting with a warning, type `allow pasting` into the Console and press `Enter` first to unlock pasting.
@@ -158,13 +215,13 @@ Discord Quests come in multiple task structures. Discord Quest Phantom categoriz
 You can also launch `discord-quest-phantom.exe` directly, but `run.cmd` is recommended because it keeps the window open.
 
 ### For Linux / VPS / Armbian / Raspberry Pi (24/7 Background Daemon):
-Run this single command to download the standalone binary and start 24/7 background execution:
+Download the standalone binary, authenticate once via **QR code**, then start 24/7 background execution:
 ```bash
 mkdir -p ~/discord-quest && cd ~/discord-quest && \
 ARCH=$(uname -m | sed 's/x86_64/amd64/' | sed 's/aarch64/arm64/') && \
-curl -sSL "https://github.com/dvapu/discord-quest-phantom/releases/download/v1.2.0/discord-quest-phantom-linux-${ARCH}.tar.gz" | tar -xz && \
+curl -sSL "https://github.com/dvapu/discord-quest-phantom/releases/download/v1.3.0/discord-quest-phantom-linux-${ARCH}.tar.gz" | tar -xz && \
 chmod +x discord-quest-phantom && \
-echo "YOUR_DISCORD_TOKEN_HERE" > .token && \
+./discord-quest-phantom -login-qr -keep-open=false && \
 nohup ./discord-quest-phantom -daemon -poll 15m -portal=false > quest.log 2>&1 &
 ```
 
@@ -200,7 +257,10 @@ systemctl daemon-reload && systemctl enable --now discord-quest-phantom
 
 | Flag | Default | Description |
 |---|---|---|
-| `-token` | `""` | Provide Discord token directly via command-line argument (otherwise `.token`, the DPAPI vault, or the interactive prompt) |
+| `-login-qr` | `false` | Authenticate this host via Discord Remote Auth v2 QR code and save `.session.json` (`0600`) |
+| `-import-session` | `""` | Import a browser session JSON export (`token`, `cookies`/`cookie_header`, `user_agent`, `x-super-properties`) into `.session.json` |
+| `-session` | auto | Custom path to persistent `.session.json` bundle (preferred over legacy `.token`) |
+| `-token` | `""` | Provide Discord token directly via command-line argument (overrides `.session.json`, `.token`, DPAPI vault) |
 | `-dry-run` | `false` | Discover and display active quests without enrolling or taking any action (read-only) |
 | `-auto-accept` / `-auto-enroll` | `true` | Auto-enroll in eligible quests (`false` to only discover and display them) |
 | `-quest-id` | `""` | Run only the quest with this ID |
@@ -272,6 +332,7 @@ What the sweep guarantees:
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `HTTP 401: Unauthorized` right after pasting a Chrome token | Old build (`<= v1.2.0`) or bare token missing paired `__dcfduid`/`__sdcfduid` cookies & matching fingerprint (Dec 18, 2026 API update) | Upgrade to `v1.3.0` and run `-login-qr -keep-open=false` (recommended) or `-import-session <file>`. |
 | Window flashes and closes instantly | Old build with LF line endings in the `.cmd` files | Use v1.1.2+ — `.gitattributes` + CI now enforce CRLF. Run `run.cmd` from a terminal to read the error. |
 | "'nul' is not recognized", "'ho' is not recognized", "'xist' is not recognized" | cmd.exe mis-parsing LF batch files (truncated `echo` / `if exist`) | Same as above: upgrade to v1.1.2+ and re-extract the ZIP. |
 | "you need to install Go and build it yourself" | Running the source tree instead of the release ZIP | Download `discord-quest-phantom-windows-amd64.zip` — it contains the prebuilt `.exe`. |
@@ -315,15 +376,17 @@ discord-quest-phantom/
 │   ├── completer/main.go       # Core orchestrator (regional sweep + Parallel Runner + Spoofer)
 │   └── test_regions/main.go    # Regional/proxy discovery benchmark (passes, exclusives, JSON export)
 ├── pkg/
-│   ├── api/                    # REST client, regional sweep engine, CDN scraper, video & heartbeat
+│   ├── api/                    # REST client, CookieJar, regional sweep engine, CDN scraper, video & heartbeat
+│   ├── auth/                   # Pure-Go Discord Remote Auth v2 WebSocket, RSA-OAEP & terminal QR renderer
 │   ├── captcha/                # Local LAN Captcha Web Portal (auto port resolution)
-│   ├── config/                 # Token resolution & CLI parsing (interactive prompt)
+│   ├── config/                 # Session/token resolution & CLI parsing
 │   ├── i18n/                   # Zero-dependency bilingual translation catalogs (EN, VI)
 │   ├── identity/               # Device fingerprint, version catalog, DPAPI profile store
 │   ├── inventory/              # Last-known-good quest snapshot (never-miss fallback)
 │   ├── pacing/                 # Bell-shaped timing jitter shared by every delay
 │   ├── presence/               # Real-game / full-screen detection that pauses the spoofer
 │   ├── scanner/                # Quest classification, lifecycle coordinator & expiry filter
+│   ├── session/                # Persistent `.session.json` bundle (0600 atomic write) & browser importer
 │   ├── spoofer/                # Win32 GUI message pump & Linux process emulation
 │   └── updater/                # GitHub release checker & update notification engine
 ├── docs/
